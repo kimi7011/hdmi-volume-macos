@@ -60,7 +60,7 @@ final class HDMIAppMixerWindowController: NSWindowController {
         } else if enabled {
             message = "控制中心與鍵盤調整總音量。預設值會在 App 下次開啟時套用。"
         } else {
-            message = "啟用 Sony HDMI 控制後，即可調整 App 的目前音量。"
+            message = "啟用 HDMI 音量控制後，即可調整 App 的目前音量。"
         }
         hint.toolTip = fallbackReason
         if hint.stringValue != message {

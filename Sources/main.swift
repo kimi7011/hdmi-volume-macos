@@ -19,8 +19,10 @@ if arguments.count == 3 && arguments[1] == "--probe",
 }
 
 if arguments.count == 2 && arguments[1] == "--recover-login-route" {
-    let sony = AudioDevices.sonyHDMI()
-    let target = sony.count == 1 ? AudioDevices.uid(sony[0]) : nil
+    let outputs = AudioDevices.hdmiOutputs()
+    let selected = [AudioDevices.defaultDevice(AudioDevices.media), AudioDevices.defaultDevice(AudioDevices.alerts)]
+        .first(where: outputs.contains)
+    let target = (selected ?? (outputs.count == 1 ? outputs.first : nil)).flatMap(AudioDevices.uid)
     AudioDevices.restore(selector: AudioDevices.media, previous: nil, target: target)
     AudioDevices.restore(selector: AudioDevices.alerts, previous: nil, target: target)
     exit(0)
@@ -28,11 +30,16 @@ if arguments.count == 2 && arguments[1] == "--recover-login-route" {
 
 if arguments.count == 2 && arguments[1] == "--check" {
     let device = AudioDevices.id(for: virtualUID)
+    let media = AudioDevices.defaultDevice(AudioDevices.media)
+    let outputs = AudioDevices.hdmiOutputs()
     print("virtual: \(device.map(AudioDevices.name) ?? "missing")")
     print("virtual gain: \(device.flatMap(AudioDevices.gain).map { String($0) } ?? "missing")")
-    print("media: \(AudioDevices.name(AudioDevices.defaultDevice(AudioDevices.media)))")
+    print("media: \(AudioDevices.name(media))")
     print("alerts: \(AudioDevices.name(AudioDevices.defaultDevice(AudioDevices.alerts)))")
-    for sony in AudioDevices.sonyHDMI() { print("Sony HDMI: \(AudioDevices.name(sony))") }
+    for output in outputs { print("HDMI output: \(AudioDevices.name(output))") }
+    if let selected = AudioDevices.preferredHDMIOutput(from: outputs, current: media) {
+        print("HDMI selected: \(AudioDevices.name(selected))")
+    }
     exit(device == nil ? 1 : 0)
 }
 
@@ -89,7 +96,7 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
             let connected = menu.addItem(withTitle: "輸出至 " + AudioDevices.name(bridge.target), action: nil, keyEquivalent: "")
             connected.isEnabled = false
         }
-        let title = busy ? "正在檢查音訊⋯" : bridge == nil ? "開始控制 Sony HDMI 音量" : "停止並恢復音訊"
+        let title = busy ? "正在檢查音訊⋯" : bridge == nil ? "開始控制 HDMI 音量" : "停止並恢復音訊"
         let toggle = menu.addItem(withTitle: title, action: #selector(toggleAudio), keyEquivalent: "")
         toggle.target = self
         toggle.isEnabled = !busy
@@ -226,18 +233,15 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
             }
             target = selected
         } else {
-            let devices = AudioDevices.sonyHDMI()
+            let devices = AudioDevices.hdmiOutputs()
             let current = AudioDevices.defaultDevice(AudioDevices.media)
-            if devices.contains(current) {
-                target = current
-            } else if devices.count == 1, let selected = devices.first {
-                target = selected
-            } else {
-                let message = devices.isEmpty ? "找不到 Sony 電視的 HDMI 音訊。請確認電視已開啟，並切到這台 Mac 的 HDMI 輸入。"
-                    : "找到多個 Sony HDMI 音訊裝置。請在「系統設定 → 聲音」選取你要使用的電視，再按一次開始。"
+            guard let selected = AudioDevices.preferredHDMIOutput(from: devices, current: current) else {
+                let message = devices.isEmpty ? "找不到 HDMI 音訊輸出。請確認電視或螢幕已開啟，並切換到這台 Mac 使用的 HDMI 輸入。"
+                    : "找到多個 HDMI 音訊輸出。請在「系統設定 → 聲音」選取要控制的 HDMI 裝置，再按一次開始。"
                 showStartupError(message)
                 return
             }
+            target = selected
         }
 
         let startingVolume = settings.rememberVolume ? savedVolume ?? .initial : .initial

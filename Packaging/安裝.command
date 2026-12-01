@@ -56,5 +56,5 @@ app_installed=1
 /usr/bin/sudo /usr/bin/ditto "$app" "$app_path"
 /usr/bin/sudo /usr/sbin/chown -R root:wheel "$app_path"
 done_installing=1
-echo '已安裝。稍後請從選單列的喇叭圖示選「開始控制 Sony HDMI 音量」。'
+echo '已安裝。稍後請從選單列的喇叭圖示選「開始控制 HDMI 音量」。'
 if [[ "$#" == 0 ]]; then /usr/bin/open -a "$app_path"; fi

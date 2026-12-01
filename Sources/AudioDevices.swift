@@ -89,11 +89,16 @@ enum AudioDevices {
         return isAlive(id) && AudioObjectGetPropertyDataSize(id, &property, 0, nil, &bytes) == noErr && bytes > 0
     }
 
-    static func sonyHDMI() -> [AudioDeviceID] {
+    static func hdmiOutputs() -> [AudioDeviceID] {
         devices().filter { id in
             read(id, address(kAudioDevicePropertyTransportType), UInt32(0)) == kAudioDeviceTransportTypeHDMI
-                && name(id).localizedCaseInsensitiveContains("sony") && canOutput(id)
+                && canOutput(id)
         }
+    }
+
+    static func preferredHDMIOutput(from outputs: [AudioDeviceID], current: AudioDeviceID) -> AudioDeviceID? {
+        if outputs.contains(current) { return current }
+        return outputs.count == 1 ? outputs.first : nil
     }
 
     static func volumeState(_ id: AudioDeviceID) -> AudioVolumeState? {
