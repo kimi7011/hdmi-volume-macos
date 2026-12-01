@@ -51,9 +51,6 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
     private var displayedVolume: Float32?
     private var testMode: Bool { arguments.count == 3 && arguments[1] == "--test-output" }
     private var loginMode: Bool { arguments.dropFirst().first == "--activate-at-login" }
-    private var mixerPrototype: Bool {
-        Bundle.main.object(forInfoDictionaryKey: "HDMIVolumeMixerPrototype") as? Bool == true
-    }
     private var launcher: URL? { Bundle.main.url(forResource: "activate-at-login", withExtension: "sh") }
     private var settingsWindow: HDMISettingsWindowController?
     private var mixerWindow: HDMIAppMixerWindowController?
@@ -71,17 +68,15 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
         item?.button?.image = NSImage(systemSymbolName: "hifispeaker", accessibilityDescription: "HDMI 音量控制")
         updateMenu()
         ProcessInfo.processInfo.disableAutomaticTermination("HDMI audio routing")
-        if mixerPrototype {
-            let workspace = NSWorkspace.shared.notificationCenter
-            for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
-                workspace.addObserver(self, selector: #selector(mixerApplicationChanged(_:)), name: name, object: nil)
-            }
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            workspace.addObserver(self, selector: #selector(mixerApplicationChanged(_:)), name: name, object: nil)
         }
-        if !mixerPrototype, settings.launchAtLogin, let launcher, HDMIPreferences.loginNeedsMigration(launcher: launcher) {
+        if settings.launchAtLogin, let launcher, HDMIPreferences.loginNeedsMigration(launcher: launcher) {
             do { try HDMIPreferences.setLoginEnabled(true, launcher: launcher) }
             catch { fputs("HDMI login migration: \(error.localizedDescription)\n", stderr) }
         }
-        if testMode || mixerPrototype || (loginMode && settings.launchAtLogin) { start() }
+        if testMode || (loginMode && settings.launchAtLogin) { start() }
         if loginMode && arguments.contains("--request-keyboard-access") {
             showSettings()
             requestKeyboardPermission()
@@ -98,15 +93,10 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
         let toggle = menu.addItem(withTitle: title, action: #selector(toggleAudio), keyEquivalent: "")
         toggle.target = self
         toggle.isEnabled = !busy
-        if mixerPrototype {
-            let mixer = menu.addItem(withTitle: "各 App 音量⋯", action: #selector(showMixer), keyEquivalent: ",")
-            mixer.target = self
-            let permission = menu.addItem(withTitle: "鍵盤音量鍵授權⋯", action: #selector(requestKeyboardPermission), keyEquivalent: "")
-            permission.target = self
-        } else {
-            let preferences = menu.addItem(withTitle: "設定⋯", action: #selector(showSettings), keyEquivalent: ",")
-            preferences.target = self
-        }
+        let mixer = menu.addItem(withTitle: "各 App 音量⋯", action: #selector(showMixer), keyEquivalent: "")
+        mixer.target = self
+        let preferences = menu.addItem(withTitle: "設定⋯", action: #selector(showSettings), keyEquivalent: ",")
+        preferences.target = self
         menu.addItem(.separator())
         let quit = menu.addItem(withTitle: "結束 HDMI 音量控制", action: #selector(quitApp), keyEquivalent: "q")
         quit.target = self
@@ -136,7 +126,8 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
                 onVisibilityChange: { [weak self] app, hidden in self?.changeAppVisibility(app, hidden: hidden) }
             )
         }
-        mixerWindow?.present(rows: mixerRows(), enabled: bridge?.isPerAppMixerActive == true)
+        mixerWindow?.present(rows: mixerRows(), enabled: bridge?.isPerAppMixerActive == true,
+                             fallbackReason: bridge?.perAppMixerFallbackReason)
     }
 
     private func mixerRows() -> [HDMIMixerRowState] {
@@ -154,7 +145,8 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
 
     private func refreshMixerWindow() {
         guard let mixerWindow else { return }
-        mixerWindow.refresh(rows: mixerRows(), enabled: bridge?.isPerAppMixerActive == true)
+        mixerWindow.refresh(rows: mixerRows(), enabled: bridge?.isPerAppMixerActive == true,
+                            fallbackReason: bridge?.perAppMixerFallbackReason)
     }
 
     private func refreshMixerApplications(force: Bool = false) {
@@ -176,7 +168,9 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
 
     @objc nonisolated private func mixerApplicationChanged(_ notification: Notification) {
         DispatchQueue.main.async { [weak self] in
-            self?.refreshMixerApplications(force: true)
+            guard let self, self.busy || self.bridge?.isPerAppMixerActive == true ||
+                    self.mixerWindow?.window?.isVisible == true else { return }
+            self.refreshMixerApplications(force: true)
         }
     }
 
@@ -224,12 +218,6 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
 
     private func start() {
         guard !busy, bridge == nil else { return }
-        if mixerPrototype,
-           let virtual = AudioDevices.id(for: virtualUID),
-           AudioDevices.defaultDevice(AudioDevices.media) == virtual {
-            showStartupError("請先在既有的 HDMI Volume 選單點「停止並恢復音訊」，再啟用各 App 音量原型。")
-            return
-        }
         let target: AudioDeviceID
         if testMode {
             guard let selected = AudioDevices.id(for: arguments[2]), AudioDevices.canOutput(selected) else {
@@ -253,18 +241,15 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
         }
 
         let startingVolume = settings.rememberVolume ? savedVolume ?? .initial : .initial
-        let useMixer = mixerPrototype
-        if useMixer { refreshMixerApplications(force: true) }
-        let initialGains = useMixer ? appGains() : [:]
+        refreshMixerApplications(force: true)
+        let initialGains = appGains()
         let initialProcessIDs = runningMixerApps.mapValues(\.processIDs)
         busy = true
         updateMenu()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result {
-                let route = try AudioBridge(target: target, perAppMixer: useMixer)
-                if useMixer {
-                    route.setAppMix(gains: initialGains, processIDs: initialProcessIDs)
-                }
+                let route = try AudioBridge(target: target, perAppMixer: true)
+                route.setAppMix(gains: initialGains, processIDs: initialProcessIDs)
                 try route.start(initialVolume: startingVolume)
                 return route
             }
@@ -274,18 +259,15 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
                 switch result {
                 case .success(let route):
                     self.bridge = route
+                    self.applyAppMix()
                     let timer = Timer(timeInterval: 0.12, target: self, selector: #selector(self.updateAudio),
                                       userInfo: nil, repeats: true)
                     self.timer = timer
                     RunLoop.main.add(timer, forMode: .common)
                     self.updateAudio()
                     guard self.bridge != nil else { return }
-                    if self.testMode || self.loginMode || useMixer { fputs("HDMI route active\n", stderr) }
-                    if useMixer {
-                        self.applyAppMix()
-                        self.showMixer()
-                    }
-                    if useMixer && arguments.contains("--request-keyboard-access") { self.requestKeyboardPermission() }
+                    if self.testMode || self.loginMode { fputs("HDMI route active\n", stderr) }
+                    self.refreshMixerWindow()
                 case .failure(let error):
                     self.showStartupError(error.localizedDescription)
                 }
@@ -310,8 +292,10 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
     }
 
     @objc private func updateAudio() {
+        let previousFallback = bridge?.perAppMixerFallbackReason
         guard bridge?.refreshGain() == true else { stop(); return }
-        if mixerPrototype { refreshMixerApplications() }
+        if bridge?.isPerAppMixerActive == true { refreshMixerApplications() }
+        if bridge?.perAppMixerFallbackReason != previousFallback { refreshMixerWindow() }
         synchronizeKeyboard()
         let state = liveVolume()
         remember(state)
@@ -450,7 +434,7 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if mixerPrototype { NSWorkspace.shared.notificationCenter.removeObserver(self) }
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         stop()
     }
 }

@@ -390,8 +390,14 @@ final class AudioBridge {
         let now = ProcessInfo.processInfo.systemUptime
         guard isPerAppMixerActive, now >= nextMixerUpdate, let previous = capture else { return true }
         nextMixerUpdate = now + 0.5
-        guard let selection = HDMIProcessTaps.select(bundleIDs: Set(appGains.keys), processIDs: appProcessIDs),
-              selection != previous.selection else { return true }
+        guard let selection = HDMIProcessTaps.select(bundleIDs: Set(appGains.keys), processIDs: appProcessIDs) else {
+            perAppMixerFallbackReason = "暫時無法取得正在播放的 App。"
+            return true
+        }
+        guard selection != previous.selection else {
+            perAppMixerFallbackReason = nil
+            return true
+        }
         do {
             let replacement = try CaptureSession(selection: selection, logStats: logStats)
             guard abs(replacement.rate - previous.rate) < 0.5 else {
@@ -412,9 +418,11 @@ final class AudioBridge {
                 throw error
             }
             capture = replacement
+            perAppMixerFallbackReason = nil
             if logStats { fputs("HDMI mixer switched to \(selection.apps.count) individual app streams\n", stderr) }
         } catch {
             nextMixerUpdate = now + 3
+            perAppMixerFallbackReason = error.localizedDescription
             fputs("HDMI mixer could not refresh streams: \(error.localizedDescription)\n", stderr)
         }
         return true

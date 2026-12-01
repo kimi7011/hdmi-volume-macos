@@ -32,14 +32,14 @@ final class HDMIAppMixerWindowController: NSWindowController {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
-    func present(rows: [HDMIMixerRowState], enabled: Bool) {
-        refresh(rows: rows, enabled: enabled)
+    func present(rows: [HDMIMixerRowState], enabled: Bool, fallbackReason: String? = nil) {
+        refresh(rows: rows, enabled: enabled, fallbackReason: fallbackReason)
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate()
     }
 
-    func refresh(rows: [HDMIMixerRowState], enabled: Bool) {
+    func refresh(rows: [HDMIMixerRowState], enabled: Bool, fallbackReason: String? = nil) {
         let visible = rows.filter { !$0.isHidden }
         let ids = visible.map(\.app.bundleID)
         if displayedIDs != ids {
@@ -54,9 +54,15 @@ final class HDMIAppMixerWindowController: NSWindowController {
             rebuildHiddenMenu(hidden)
             hiddenApps = hidden
         }
-        let message = enabled
-            ? "控制中心與鍵盤調整總音量。預設值會在 App 下次開啟時套用。"
-            : "啟用 Sony HDMI 控制後，即可調整 App 的目前音量。"
+        let message: String
+        if fallbackReason != nil {
+            message = enabled ? "部分個別音量尚未套用。" : "個別音量暫時無法使用。總音量仍可調整。"
+        } else if enabled {
+            message = "控制中心與鍵盤調整總音量。預設值會在 App 下次開啟時套用。"
+        } else {
+            message = "啟用 Sony HDMI 控制後，即可調整 App 的目前音量。"
+        }
+        hint.toolTip = fallbackReason
         if hint.stringValue != message {
             hint.stringValue = message
         }

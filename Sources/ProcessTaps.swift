@@ -179,13 +179,13 @@ struct HDMIMixerCaptureLayout {
     init(aggregateID: AudioDeviceID, tapUIDs: [String], tapChannels: [UInt32], logStats: Bool) throws {
         let ordered = Self.orderedTapUIDs(aggregateID)
         guard ordered == tapUIDs else {
-            throw AudioFailure(message: "macOS 回傳的音訊軌順序與原型設定不符。")
+            throw AudioFailure(message: "macOS 回傳的音訊軌順序與混音設定不符。")
         }
         let channels = try Self.channelCounts(aggregateID)
         if logStats { fputs("HDMI mixer layout taps=\(tapChannels) inputBuffers=\(channels)\n", stderr) }
         guard tapChannels.count >= 2, tapChannels.allSatisfy({ (1...2).contains($0) }),
               channels.allSatisfy({ $0 > 0 }), channels.reduce(0, +) == tapChannels.reduce(0, +) else {
-            throw AudioFailure(message: "macOS 回傳的音訊軌聲道數與原型設定不符。")
+            throw AudioFailure(message: "macOS 回傳的音訊軌聲道數與混音設定不符。")
         }
 
         var buffer = 0

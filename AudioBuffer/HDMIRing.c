@@ -164,7 +164,7 @@ uint32_t HDMIRingWriteInterleaved(HDMIRing *ring, const float *samples,
 }
 
 static StereoFrame busFrame(HDMIRingMixerInput input, uint32_t index) {
-    if (input.left == NULL || index >= input.frames || (input.stride != 1 && input.stride != 2)) {
+    if (input.left == NULL || index >= input.frames || input.stride == 0) {
         return (StereoFrame){0, 0};
     }
     size_t offset = (size_t)index * input.stride;
@@ -204,7 +204,7 @@ uint32_t HDMIRingWriteMix(HDMIRing *ring, HDMIAppMixer *mixer, HDMIRingMixerInpu
         float gain = bus->currentGain;
         float target = atomic_load_explicit(&bus->targetGain, memory_order_relaxed);
         uint32_t usable = input.frames < accepted ? input.frames : accepted;
-        if (input.left == NULL || (input.stride != 1 && input.stride != 2)) usable = 0;
+        if (input.left == NULL || input.stride == 0) usable = 0;
         for (uint32_t index = 0; index < usable; ++index) {
             gain = approachGain(gain, target, mixer->gainIncrement);
             StereoFrame frame = busFrame(input, index);

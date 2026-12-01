@@ -21,6 +21,8 @@ brew uninstall --cask kimi7011/hdmi-volume-macos/hdmi-volume
 
 從選單列的喇叭圖示選「開始控制 Sony HDMI 音量」。首次使用時，請允許擷取系統音訊。選「停止並恢復音訊」可切回原本的輸出。
 
+選「各 App 音量⋯」可調整或靜音個別 App，並設定下次開啟時的預設音量。用「隱藏」整理清單，從「已隱藏的 App」恢復顯示。控制中心與鍵盤仍調整總音量。若某個 App 仍直接輸出到電視，可在 HDMI 音量控制啟用後重新開啟該 App。
+
 ## 手動建置與安裝
 
 使用含 macOS 26 或更新 SDK 的 Xcode Command Line Tools，在專案目錄執行：

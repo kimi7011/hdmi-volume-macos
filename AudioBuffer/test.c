@@ -136,22 +136,21 @@ static void testStalledOutput(void) {
 
 static void checkAppMix(HDMIRing *ring, HDMIAppMixer *mixer,
                         float chromeGain, float musicGain, float masterGain) {
-    float remainder[blockSize];
-    float chrome[blockSize * 2];
+    float packed[blockSize * 3];
     float musicLeft[blockSize];
     float musicRight[blockSize];
     float thirdApp[blockSize];
     for (int frame = 0; frame < blockSize; ++frame) {
-        remainder[frame] = 0.05f;
-        chrome[frame * 2] = 0.20f;
-        chrome[frame * 2 + 1] = 0.10f;
+        packed[frame * 3] = 0.05f;
+        packed[frame * 3 + 1] = 0.20f;
+        packed[frame * 3 + 2] = 0.10f;
         musicLeft[frame] = 0.30f;
         musicRight[frame] = -0.15f;
         thirdApp[frame] = 0.16f;
     }
 
     const HDMIRingMixerInput apps[] = {
-        {chrome, chrome + 1, blockSize, 2},
+        {packed + 1, packed + 2, blockSize, 3},
         {musicLeft, musicRight, blockSize, 1},
         {thirdApp, NULL, blockSize, 1}
     };
@@ -161,7 +160,7 @@ static void checkAppMix(HDMIRing *ring, HDMIAppMixer *mixer,
     float left[blockSize];
     float right[blockSize];
     for (int block = 0; block < 16; ++block) {
-        assert(HDMIRingWriteMix(ring, mixer, (HDMIRingMixerInput){remainder, NULL, blockSize, 1},
+        assert(HDMIRingWriteMix(ring, mixer, (HDMIRingMixerInput){packed, NULL, blockSize, 3},
                                apps, 3) == blockSize);
         HDMIRingReadPlanar(ring, left, right, blockSize);
     }
