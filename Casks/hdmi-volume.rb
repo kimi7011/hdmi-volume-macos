@@ -1,13 +1,13 @@
 cask "hdmi-volume" do
-  version "0.3.0"
-  sha256 "533c73436526ff793dccd9dd5d9b849d2798fbdb0ff1fe6d7906d4b6e5005fed"
+  version "0.3.1"
+  sha256 "77fbf87bccc7e4adc76e72432932e51a8b5ebe3b53fbf93030278e1edae7cd0a"
 
-  revision = "759163437c594f07fa20eed38020eaf11e6f1bfd"
+  revision = "c8a7ab636c562f806184ef89489e8845761d0e36"
   source = "hdmi-volume-macos-#{revision}"
 
   url "https://github.com/kimi7011/hdmi-volume-macos/archive/#{revision}.tar.gz"
   name "HDMI Volume"
-  desc "Menu bar volume control for Sony HDMI TVs"
+  desc "Menu bar volume control for HDMI audio"
   homepage "https://github.com/kimi7011/hdmi-volume-macos"
 
   depends_on arch: :arm64
@@ -18,6 +18,6 @@ cask "hdmi-volume" do
   uninstall script: "#{source}/Packaging/移除.command"
 
   caveats <<~EOS
-    Open HDMI Volume from Applications and select「開始控制 Sony HDMI 音量」in the menu bar.
+    Open HDMI Volume from Applications and select "開始控制 HDMI 音量" in the menu bar.
   EOS
 end
