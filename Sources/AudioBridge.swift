@@ -2,6 +2,20 @@ import AudioToolbox
 import CoreAudio
 import Foundation
 
+enum HDMISystemAudioAuthorizationRequired: LocalizedError {
+    case permissionDenied
+    case signalNotObserved
+
+    var errorDescription: String? {
+        "尚未確認可擷取系統音訊。請在「系統設定 → 隱私權與安全性 → 螢幕與系統音訊錄製」允許 HDMI 音量控制。"
+    }
+}
+
+private func checkCapture(_ status: OSStatus, _ operation: String) throws {
+    if status == kAudioDevicePermissionsError { throw HDMISystemAudioAuthorizationRequired.permissionDenied }
+    try AudioDevices.check(status, operation)
+}
+
 private let captureIO: AudioDeviceIOProc = { _, _, input, _, _, _, context in
     guard let context else { return noErr }
     let ring = OpaquePointer(context)
@@ -82,38 +96,41 @@ private let renderAudio: AURenderCallback = { context, _, _, _, frames, output i
     return noErr
 }
 
-/// Short signal sent directly to the virtual device before changing any defaults.
-/// The HDMI renderer is at zero gain during this verification.
-private final class ProbeSignal {
-    let samples: [Float]
-    var position = 0
+private final class AuthorizationProbePlayback {
+    let allowTone = DispatchSemaphore(value: 0)
+    let finished = DispatchSemaphore(value: 0)
+    let tone: [Float]
+    var status: OSStatus = noErr
+    private var queuedTone = false
 
     init(rate: Double) {
-        let length = Int(rate * 0.4)
-        samples = (0..<length).map { index in
-            let envelope = min(1, Double(min(index, length - index)) / (rate * 0.02))
-            return Float(0.04 * envelope * sin(2 * Double.pi * 523.25 * Double(index) / rate))
+        let toneFrames = Int(rate * 0.4)
+        let totalFrames = Int(rate * 0.55)
+        var tone = [Float](repeating: 0, count: totalFrames * 2)
+        for index in 0..<toneFrames {
+            let envelope = min(1, Double(min(index, toneFrames - index)) / (rate * 0.02))
+            let sample = Float(0.008 * envelope * sin(2 * Double.pi * 523.25 * Double(index) / rate))
+            tone[index * 2] = sample
+            tone[index * 2 + 1] = sample
         }
+        self.tone = tone
     }
-}
 
-private let renderProbe: AURenderCallback = { context, _, _, _, frames, output in
-    guard let output else { return kAudio_ParamError }
-    let probe = Unmanaged<ProbeSignal>.fromOpaque(context).takeUnretainedValue()
-    let buffers = UnsafeMutableAudioBufferListPointer(output)
-    let count = Int(frames)
-    probe.samples.withUnsafeBufferPointer { samples in
-        for buffer in buffers {
-            guard let data = buffer.mData, Int(buffer.mDataByteSize) >= count * MemoryLayout<Float>.stride else { continue }
-            let output = data.assumingMemoryBound(to: Float.self)
-            for i in 0..<count {
-                let index = probe.position + i
-                output[i] = index < samples.count ? samples[index] : 0
+    func refill(queue: AudioQueueRef, buffer: AudioQueueBufferRef) {
+        if queuedTone {
+            finished.signal()
+            return
+        }
+        if allowTone.wait(timeout: .now()) == .success {
+            queuedTone = true
+            tone.withUnsafeBytes { samples in
+                buffer.pointee.mAudioData.copyMemory(from: samples.baseAddress!, byteCount: samples.count)
+                buffer.pointee.mAudioDataByteSize = UInt32(samples.count)
             }
         }
+        status = AudioQueueEnqueueBuffer(queue, buffer, 0, nil)
+        if status != noErr { finished.signal() }
     }
-    probe.position = min(probe.samples.count, probe.position + count)
-    return noErr
 }
 
 private final class OutputUnit {
@@ -180,16 +197,16 @@ private final class CaptureSession {
     private var running = false
     private var mixerCapture: MixerCapture?
 
-    init(selection: HDMIMixerSelection, logStats: Bool) throws {
+    init(selection: HDMIMixerSelection, logStats: Bool, probeTap: CATapDescription? = nil) throws {
         var aggregateID = AudioDeviceID(0)
         var tapIDs: [AudioObjectID] = []
         var tapUIDs: [String] = []
         var tapChannels: [UInt32] = []
         var rate: Double = 0
         do {
-            for description in HDMIProcessTaps.descriptions(selection: selection) {
+            for description in probeTap.map({ [$0] }) ?? HDMIProcessTaps.descriptions(selection: selection) {
                 var tapID = AudioObjectID(0)
-                try AudioDevices.check(AudioHardwareCreateProcessTap(description, &tapID), "建立系統音訊擷取")
+                try checkCapture(AudioHardwareCreateProcessTap(description, &tapID), "建立系統音訊擷取")
                 tapIDs.append(tapID)
                 guard let uid = AudioDevices.string(tapID, selector: kAudioTapPropertyUID),
                       let format = AudioDevices.read(tapID, AudioDevices.address(kAudioTapPropertyFormat), AudioStreamBasicDescription()),
@@ -209,8 +226,8 @@ private final class CaptureSession {
                 kAudioAggregateDeviceIsPrivateKey: true,
                 kAudioAggregateDeviceTapListKey: tapUIDs.map { [kAudioSubTapUIDKey: $0] }
             ]
-            try AudioDevices.check(AudioHardwareCreateAggregateDevice(configuration as CFDictionary, &aggregateID),
-                                   "建立私人音訊擷取裝置")
+            try checkCapture(AudioHardwareCreateAggregateDevice(configuration as CFDictionary, &aggregateID),
+                             "建立私人音訊擷取裝置")
             layout = selection.apps.isEmpty ? nil :
                 try HDMIMixerCaptureLayout(aggregateID: aggregateID, tapUIDs: tapUIDs,
                                           tapChannels: tapChannels, logStats: logStats)
@@ -244,14 +261,13 @@ private final class CaptureSession {
             callback = captureIO
             context = UnsafeMutableRawPointer(ring)
         }
-        try AudioDevices.check(AudioDeviceCreateIOProcID(aggregateID, callback, context, &ioProc),
-                               "建立系統音訊擷取")
+        try checkCapture(AudioDeviceCreateIOProcID(aggregateID, callback, context, &ioProc), "建立系統音訊擷取")
         guard ioProc != nil else { throw AudioFailure(message: "無法取得音訊擷取入口。") }
     }
 
     func start() throws {
         guard let ioProc else { throw AudioFailure(message: "音訊擷取入口尚未準備完成。") }
-        try AudioDevices.check(AudioDeviceStart(aggregateID, ioProc), "啟動系統音訊擷取")
+        try checkCapture(AudioDeviceStart(aggregateID, ioProc), "啟動系統音訊擷取")
         running = true
     }
 
@@ -259,6 +275,14 @@ private final class CaptureSession {
         guard running, let ioProc else { return }
         try AudioDevices.check(AudioDeviceStop(aggregateID, ioProc), "暫停系統音訊擷取")
         running = false
+    }
+
+    func disconnectIO() throws {
+        try pause()
+        guard let ioProc else { return }
+        try AudioDevices.check(AudioDeviceDestroyIOProcID(aggregateID, ioProc), "清除音訊測試入口")
+        self.ioProc = nil
+        mixerCapture = nil
     }
 
     func setGains(_ gains: [String: Float]) {
@@ -293,6 +317,7 @@ final class AudioBridge {
 
     private var capture: CaptureSession?
     private var ring: OpaquePointer?
+    private var preparedOutputRate: Double?
     private var sink: OutputUnit?
     private var recovery: Process?
     private var recoveryInput: FileHandle?
@@ -326,64 +351,67 @@ final class AudioBridge {
         capture?.setGains(next)
     }
 
-    func start(initialVolume: AudioVolumeState) throws {
+    func prepare() throws {
+        guard capture == nil else { throw AudioFailure(message: "音訊擷取已經準備完成。") }
+        try verifySystemAudioAuthorization()
         perAppMixerFallbackReason = nil
-        if perAppMixer {
-            do {
-                try start(initialVolume: initialVolume, perApp: true)
-                isPerAppMixerActive = true
-                if logStats { fputs("HDMI mixer active\n", stderr) }
-                return
-            } catch {
-                perAppMixerFallbackReason = error.localizedDescription
-                fputs("HDMI mixer fallback: \(error.localizedDescription)\n", stderr)
-            }
+        let selection = perAppMixer ? HDMIProcessTaps.select(bundleIDs: Set(appGains.keys), processIDs: appProcessIDs) ?? .empty : .empty
+        do {
+            try prepareCapture(selection: selection)
+            isPerAppMixerActive = perAppMixer
+        } catch {
+            stop()
+            guard !selection.apps.isEmpty,
+                  (error as? HDMISystemAudioAuthorizationRequired) != .permissionDenied else { throw error }
+            perAppMixerFallbackReason = error.localizedDescription
+            fputs("HDMI mixer fallback: \(error.localizedDescription)\n", stderr)
+            do { try prepareCapture(selection: .empty) }
+            catch { stop(); throw error }
         }
-        try start(initialVolume: initialVolume, perApp: false)
     }
 
-    private func start(initialVolume: AudioVolumeState, perApp: Bool) throws {
-        do {
-            let selection = perApp ? HDMIProcessTaps.select(bundleIDs: Set(appGains.keys), processIDs: appProcessIDs) ?? .empty : .empty
-            let capture = try CaptureSession(selection: selection, logStats: logStats)
-            let captureRate = capture.rate
-            guard let outputRate = AudioDevices.read(target, AudioDevices.address(kAudioDevicePropertyNominalSampleRate), Float64(0)),
-                  outputRate.isFinite, outputRate >= 8_000,
-                  let ring = HDMIRingCreate(captureRate, outputRate) else {
-                throw AudioFailure(message: "無法建立 HDMI 音訊緩衝區。")
-            }
-            self.ring = ring
-            HDMIRingSetGain(ring, 0)
-            self.capture = capture
-            try capture.prepare(ring: ring, gains: appGains)
-            try capture.start()
-            sink = try OutputUnit(device: target, rate: outputRate, callback: renderAudio, context: UnsafeMutableRawPointer(ring))
-            let probeVolume = initialVolume.volume > 0 ? initialVolume.volume : AudioVolumeState.initial.volume
-            try AudioDevices.setVolumeState(AudioVolumeState(volume: probeVolume, muted: false), on: virtual)
-            let directProbe = try verifySignal(captureRate: captureRate)
-            let mediaNow = AudioDevices.uid(AudioDevices.defaultDevice(AudioDevices.media))
-            let alertsNow = AudioDevices.uid(AudioDevices.defaultDevice(AudioDevices.alerts))
-            guard mediaNow == originals.media, alertsNow == originals.alerts else {
-                throw AudioFailure(message: "音訊輸出已經變更。請重新按「開始」。")
-            }
-            try startRecovery()
-            try AudioDevices.setDefault(virtual, selector: AudioDevices.media)
-            try AudioDevices.setDefault(virtual, selector: AudioDevices.alerts)
-            if !directProbe, try !verifyDefaultSignal() {
-                throw AudioFailure(message: "未收到測試音。請在「系統設定 → 隱私權與安全性 → 螢幕與系統錄音」允許此 App 擷取系統音訊，然後再試一次。")
-            }
-            guard AudioDevices.defaultDevice(AudioDevices.media) == virtual else {
-                throw AudioFailure(message: "HDMI 音訊輸出已中斷。")
-            }
-            try AudioDevices.setVolumeState(initialVolume, on: virtual)
-            guard refreshGain() else { throw AudioFailure(message: "HDMI 音訊輸出已中斷。") }
-        } catch {
-            let previousRecovery = recovery
-            stop()
-            // Finish an earlier recovery before retrying with the single mixed tap.
-            if perApp { previousRecovery?.waitUntilExit() }
-            throw error
+    private func prepareCapture(selection: HDMIMixerSelection) throws {
+        let capture = try CaptureSession(selection: selection, logStats: logStats)
+        let captureRate = capture.rate
+        guard let outputRate = AudioDevices.read(target, AudioDevices.address(kAudioDevicePropertyNominalSampleRate), Float64(0)),
+              let playbackRing = HDMIRingCreate(captureRate, outputRate) else {
+            throw AudioFailure(message: "無法建立 HDMI 音訊緩衝區。")
         }
+        ring = playbackRing
+        self.capture = capture
+        HDMIRingSetGain(playbackRing, 0)
+        try capture.prepare(ring: playbackRing, gains: appGains)
+        preparedOutputRate = outputRate
+    }
+
+    func activate(initialVolume: AudioVolumeState, checkAuthorization: () throws -> Void = {}) throws {
+        do { try activatePrepared(initialVolume: initialVolume, checkAuthorization: checkAuthorization) }
+        catch { stop(); throw error }
+    }
+
+    private func activatePrepared(initialVolume: AudioVolumeState, checkAuthorization: () throws -> Void) throws {
+        guard let capture, let ring, let outputRate = preparedOutputRate, sink == nil else {
+            throw AudioFailure(message: "音訊擷取尚未準備完成。")
+        }
+        guard AudioDevices.uid(target) == originals.target, AudioDevices.canOutput(target),
+              AudioDevices.read(target, AudioDevices.address(kAudioDevicePropertyNominalSampleRate), Float64(0)) == outputRate else {
+            throw AudioFailure(message: "HDMI 音訊輸出已經變更。請重新按「開始」。")
+        }
+        try capture.start()
+        sink = try OutputUnit(device: target, rate: outputRate, callback: renderAudio, context: UnsafeMutableRawPointer(ring))
+        let mediaNow = AudioDevices.uid(AudioDevices.defaultDevice(AudioDevices.media))
+        let alertsNow = AudioDevices.uid(AudioDevices.defaultDevice(AudioDevices.alerts))
+        guard mediaNow == originals.media, alertsNow == originals.alerts else {
+            throw AudioFailure(message: "音訊輸出已經變更。請重新按「開始」。")
+        }
+        try startRecovery()
+        try checkAuthorization()
+        try AudioDevices.setDefault(virtual, selector: AudioDevices.media)
+        try checkAuthorization()
+        try AudioDevices.setDefault(virtual, selector: AudioDevices.alerts)
+        try AudioDevices.setVolumeState(initialVolume, on: virtual)
+        guard refreshGain() else { throw AudioFailure(message: "HDMI 音訊輸出已中斷。") }
+        if isPerAppMixerActive, logStats { fputs("HDMI mixer active\n", stderr) }
     }
 
     private func updateMixer(ring: OpaquePointer) -> Bool {
@@ -428,48 +456,166 @@ final class AudioBridge {
         return true
     }
 
-    private func verifySignal(captureRate: Double) throws -> Bool {
-        guard let executable = Bundle.main.executableURL else { return false }
+    private func verifySystemAudioAuthorization() throws {
+        guard let executable = Bundle.main.executableURL else {
+            throw AudioFailure(message: "找不到音訊測試工具。")
+        }
+        let device = AudioDevices.defaultDevice(AudioDevices.media)
+        guard device != virtual, AudioDevices.canOutput(device), let deviceUID = AudioDevices.uid(device),
+              let rate = AudioDevices.read(device, AudioDevices.address(kAudioDevicePropertyNominalSampleRate), Float64(0)),
+              rate.isFinite, (8_000...384_000).contains(rate) else {
+            throw AudioFailure(message: "無法使用目前的音訊輸出進行授權測試。")
+        }
         let probe = Process()
+        let control = Pipe()
+        let diagnostics = Pipe()
+        guard fcntl(control.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+            throw AudioFailure(message: "無法建立音訊測試控制通道。")
+        }
         probe.executableURL = executable
-        probe.arguments = ["--probe", String(captureRate)]
+        probe.arguments = ["--probe", String(rate), deviceUID]
+        probe.standardInput = control
+        probe.standardError = diagnostics
         try probe.run()
-        // A separate process makes the signal representative of app playback.
-        defer { if probe.isRunning { probe.terminate() } }
-        return waitForSignal(seconds: 1.5)
+        defer {
+            try? control.fileHandleForWriting.close()
+            if probe.isRunning { probe.terminate() }
+        }
+        let processID = try awaitProbeOutput(probe, diagnostics: diagnostics)
+        let tap = CATapDescription(stereoMixdownOfProcesses: [processID])
+        tap.name = "HDMI 音量控制授權測試"
+        tap.isPrivate = true
+        tap.muteBehavior = .mutedWhenTapped
+
+        var verificationRing: OpaquePointer?
+        defer { if let verificationRing { HDMIRingDestroy(verificationRing) } }
+        do {
+            let capture = try CaptureSession(selection: .empty, logStats: logStats, probeTap: tap)
+            defer { withExtendedLifetime(capture) {} }
+            guard let ring = HDMIRingCreate(capture.rate, capture.rate) else {
+                throw AudioFailure(message: "無法建立音訊授權測試緩衝區。")
+            }
+            verificationRing = ring
+            try capture.prepare(ring: ring, gains: [:])
+            try capture.start()
+            try control.fileHandleForWriting.write(contentsOf: Data([1]))
+            try control.fileHandleForWriting.close()
+            try observeProbe(probe, ring: ring, diagnostics: diagnostics)
+            try capture.disconnectIO()
+        }
     }
 
-    private func verifyDefaultSignal() throws -> Bool {
-        let probe = Process()
-        probe.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
-        probe.arguments = ["-v", "0.1", "/System/Library/Sounds/Glass.aiff"]
-        try probe.run()
-        defer { if probe.isRunning { probe.terminate() } }
-        return waitForSignal(seconds: 1.5)
+    private func awaitProbeOutput(_ probe: Process, diagnostics: Pipe) throws -> AudioObjectID {
+        var pid = probe.processIdentifier
+        var address = AudioDevices.address(kAudioHardwarePropertyTranslatePIDToProcessObject)
+        let deadline = ProcessInfo.processInfo.systemUptime + 3
+        while probe.isRunning, ProcessInfo.processInfo.systemUptime < deadline {
+            var processID = AudioObjectID(kAudioObjectUnknown)
+            var bytes = UInt32(MemoryLayout<AudioObjectID>.size)
+            let status = AudioObjectGetPropertyData(AudioDevices.system, &address, UInt32(MemoryLayout<pid_t>.size),
+                                                    &pid, &bytes, &processID)
+            if status == noErr, processID != kAudioObjectUnknown,
+               AudioDevices.read(processID, AudioDevices.address(kAudioProcessPropertyIsRunningOutput), UInt32(0)) == 1 {
+                return processID
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        if !probe.isRunning { throw probeFailure(diagnostics) }
+        throw AudioFailure(message: "音訊測試未能取得獨立的播放程序。")
     }
 
-    private func waitForSignal(seconds: TimeInterval) -> Bool {
-        guard let ring else { return false }
-        let timeout = ProcessInfo.processInfo.systemUptime + seconds
+    private func probeFailure(_ diagnostics: Pipe) -> AudioFailure {
+        let detail = String(decoding: diagnostics.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return AudioFailure(message: detail.isEmpty ? "無法播放音訊測試訊號。" : detail)
+    }
+
+    private func observeProbe(_ probe: Process, ring: OpaquePointer, diagnostics: Pipe) throws {
+        let timeout = ProcessInfo.processInfo.systemUptime + 3
+        let discardFrames: UInt32 = 8_192
+        var discard = [Float](repeating: 0, count: Int(discardFrames))
         var stats = HDMIRingStats()
-        while ProcessInfo.processInfo.systemUptime < timeout {
+        var observed = false
+        repeat {
             HDMIRingGetStats(ring, &stats)
-            if stats.inputPeak > 0.002, stats.renderedFrames > 0 { return true }
+            observed = observed || stats.inputPeak > 0.0005
+            if !observed {
+                // Keep space available for the test signal without starting an HDMI sink.
+                _ = HDMIRingReadPlanar(ring, &discard, nil, discardFrames)
+            }
             Thread.sleep(forTimeInterval: 0.01)
+        } while probe.isRunning && ProcessInfo.processInfo.systemUptime < timeout
+        guard !probe.isRunning else { throw AudioFailure(message: "音訊測試播放逾時。") }
+        guard probe.terminationStatus == 0 else { throw probeFailure(diagnostics) }
+        HDMIRingGetStats(ring, &stats)
+        if !observed, stats.inputPeak <= 0.0005 {
+            if logStats {
+                fputs("HDMI authorization probe failed input=\(stats.inputFrames) inputPeak=\(stats.inputPeak)\n", stderr)
+            }
+            throw HDMISystemAudioAuthorizationRequired.signalNotObserved
         }
-        if logStats {
-            fputs("HDMI probe failed input=\(stats.inputFrames) rendered=\(stats.renderedFrames) inputPeak=\(stats.inputPeak) outputSilence=\(stats.silenceFrames) aggregate=\(capture?.aggregateID ?? 0)\n", stderr)
-        }
-        return false
     }
 
-    static func emitProbe(rate: Double) throws {
-        guard let virtual = AudioDevices.id(for: virtualUID) else { return }
-        let probe = ProbeSignal(rate: rate)
-        let unit = try OutputUnit(device: virtual, rate: rate, callback: renderProbe,
-                                  context: Unmanaged.passUnretained(probe).toOpaque())
-        Thread.sleep(forTimeInterval: 0.65)
-        withExtendedLifetime(probe) { unit.close() }
+    static func emitProbe(rate: Double, deviceUID: String) throws {
+        guard let device = AudioDevices.id(for: deviceUID), AudioDevices.canOutput(device) else {
+            throw AudioFailure(message: "找不到音訊測試裝置。")
+        }
+        let playback = AuthorizationProbePlayback(rate: rate)
+        let callback: AudioQueueOutputCallback = { context, queue, buffer in
+            guard let context else { return }
+            Unmanaged<AuthorizationProbePlayback>.fromOpaque(context).takeUnretainedValue().refill(queue: queue, buffer: buffer)
+        }
+        let bytesPerFrame = UInt32(2 * MemoryLayout<Float>.stride)
+        var format = AudioStreamBasicDescription(mSampleRate: rate, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagsNativeFloatPacked, mBytesPerPacket: bytesPerFrame, mFramesPerPacket: 1,
+            mBytesPerFrame: bytesPerFrame, mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0)
+        var output: AudioQueueRef?
+        try AudioDevices.check(AudioQueueNewOutput(&format, callback, Unmanaged.passUnretained(playback).toOpaque(),
+                                                   nil, nil, 0, &output), "建立音訊測試播放")
+        guard let output else { throw AudioFailure(message: "無法建立音訊測試播放。") }
+        defer {
+            AudioQueueDispose(output, true)
+            withExtendedLifetime(playback) {}
+        }
+        let preferredUID = deviceUID as CFString
+        var preferredDevice = Unmanaged.passUnretained(preferredUID)
+        let deviceSize = UInt32(MemoryLayout.size(ofValue: preferredDevice))
+        try AudioDevices.check(AudioQueueSetProperty(output, kAudioQueueProperty_CurrentDevice,
+                                                      &preferredDevice, deviceSize), "選取音訊測試裝置")
+        var selectedDevice: Unmanaged<CFString>?
+        var selectedSize = deviceSize
+        try AudioDevices.check(AudioQueueGetProperty(output, kAudioQueueProperty_CurrentDevice,
+                                                      &selectedDevice, &selectedSize), "確認音訊測試裝置")
+        guard selectedDevice?.takeUnretainedValue() as String? == deviceUID else {
+            throw AudioFailure(message: "無法使用指定的音訊測試裝置。")
+        }
+
+        let bufferSize = UInt32(playback.tone.count * MemoryLayout<Float>.size)
+        var buffer: AudioQueueBufferRef?
+        try AudioDevices.check(AudioQueueAllocateBuffer(output, bufferSize, &buffer), "建立音訊測試緩衝區")
+        guard let buffer else { throw AudioFailure(message: "無法建立音訊測試緩衝區。") }
+        let silenceBytes = UInt32(rate * 0.1) * bytesPerFrame
+        memset(buffer.pointee.mAudioData, 0, Int(silenceBytes))
+        buffer.pointee.mAudioDataByteSize = silenceBytes
+        try AudioDevices.check(AudioQueueEnqueueBuffer(output, buffer, 0, nil), "安排音訊測試播放")
+        try AudioDevices.check(AudioQueueStart(output, nil), "啟動音訊測試播放")
+        guard try FileHandle.standardInput.read(upToCount: 1) == Data([1]) else { return }
+        playback.allowTone.signal()
+        guard playback.finished.wait(timeout: .now() + 1.5) == .success else {
+            throw AudioFailure(message: "音訊測試裝置未完成播放。")
+        }
+        try AudioDevices.check(playback.status, "安排音訊測試播放")
+        try AudioDevices.check(AudioQueueStop(output, false), "結束音訊測試播放")
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.8
+        repeat {
+            var running: UInt32 = 0
+            var size = UInt32(MemoryLayout.size(ofValue: running))
+            try AudioDevices.check(AudioQueueGetProperty(output, kAudioQueueProperty_IsRunning, &running, &size),
+                                   "確認音訊測試已結束")
+            if running == 0 { return }
+            Thread.sleep(forTimeInterval: 0.01)
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        throw AudioFailure(message: "音訊測試裝置未完成播放。")
     }
 
     @discardableResult
@@ -511,6 +657,7 @@ final class AudioBridge {
 
     func stop() {
         isPerAppMixerActive = false
+        preparedOutputRate = nil
         if recovery != nil { originals.restore() }
         try? recoveryInput?.close()
         recoveryInput = nil

@@ -73,13 +73,13 @@ exit_if_app_is_running "$state"
 
 remaining=30
 app_seen=0
-waiting_logged=0
+waiting_logged=''
 while (( remaining > 0 )); do
     if [[ ! -x "$binary" || ! -d "$driver" ]]; then exit 0; fi
     state=$("$binary" --check 2>/dev/null) || state=''
     check_processes
-    authorization_state=$(/usr/bin/grep -Ex 'HDMI keyboard authorization (pending|ready|canceled)' "$app_log" | /usr/bin/tail -n 1) || authorization_state=''
-    if [[ "$authorization_state" == 'HDMI keyboard authorization canceled' ]]; then
+    authorization_state=$(/usr/bin/grep -Ex 'HDMI (keyboard|system audio) authorization (pending|ready|canceled)' "$app_log" | /usr/bin/tail -n 1) || authorization_state=''
+    if [[ "$authorization_state" == *' authorization canceled' ]]; then
         printf '%s\n' '已取消這次 HDMI 音量控制登入啟動。'
         exit 0
     fi
@@ -93,11 +93,13 @@ while (( remaining > 0 )); do
         exit 1
     fi
     if (( app_running )); then app_seen=1; fi
-    if (( app_running )) && output_selected "$state" &&
-        [[ "$authorization_state" == 'HDMI keyboard authorization pending' ]]; then
-        if (( ! waiting_logged )); then
-            printf '%s\n' '正在等待鍵盤音量鍵授權。'
-            waiting_logged=1
+    if (( app_running )) && output_selected "$state" && [[ "$authorization_state" == *' authorization pending' ]]; then
+        if [[ "$waiting_logged" != "$authorization_state" ]]; then
+            case "$authorization_state" in
+                'HDMI keyboard authorization pending') printf '%s\n' '正在等待鍵盤音量鍵授權。' ;;
+                'HDMI system audio authorization pending') printf '%s\n' '正在等待系統音訊擷取授權。' ;;
+            esac
+            waiting_logged="$authorization_state"
         fi
         remaining=30
     else

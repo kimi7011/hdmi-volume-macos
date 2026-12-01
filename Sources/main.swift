@@ -12,10 +12,15 @@ if arguments.count == 5 && arguments[1] == "--recover" {
     exit(0)
 }
 
-if arguments.count == 3 && arguments[1] == "--probe",
+if arguments.count == 4 && arguments[1] == "--probe",
    let rate = Double(arguments[2]), rate.isFinite, (8_000...384_000).contains(rate) {
-    try AudioBridge.emitProbe(rate: rate)
-    exit(0)
+    do {
+        try AudioBridge.emitProbe(rate: rate, deviceUID: arguments[3])
+        exit(0)
+    } catch {
+        fputs("HDMI capture probe: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
 }
 
 if arguments.count == 2 && arguments[1] == "--recover-login-route" {
@@ -43,6 +48,16 @@ if arguments.count == 2 && arguments[1] == "--check" {
     exit(device == nil ? 1 : 0)
 }
 
+enum HDMIAuthorizationKind: String {
+    case keyboard
+    case systemAudio = "system audio"
+}
+
+private enum HDMIAudioStartInterruption: Error {
+    case canceled
+    case keyboardAuthorizationLost
+}
+
 @MainActor
 final class HDMIApplication: NSObject, NSApplicationDelegate {
     private var item: NSStatusItem?
@@ -60,8 +75,11 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
     private var loginMode: Bool { arguments.dropFirst().first == "--activate-at-login" }
     private var launcher: URL? { Bundle.main.url(forResource: "activate-at-login", withExtension: "sh") }
     private var settingsWindow: HDMISettingsWindowController?
-    private var keyboardAuthorizationWindow: HDMIKeyboardAuthorizationWindowController?
-    private var keyboardAuthorizationTimer: Timer?
+    private var authorizationWindow: HDMIAuthorizationWindowController?
+    private var authorizationTimer: Timer?
+    private var pendingAuthorization: HDMIAuthorizationKind?
+    private var preparingAudio = false
+    private var preparationCanceled = false
     private var mixerWindow: HDMIAppMixerWindowController?
     private var volumeHUD: HDMIVolumeHUD?
     private var keyboardPermission = false
@@ -86,7 +104,7 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
             catch { fputs("HDMI login migration: \(error.localizedDescription)\n", stderr) }
         }
         if testMode || (loginMode && settings.launchAtLogin) { start() }
-        if loginMode && arguments.contains("--request-keyboard-access") && keyboardAuthorizationTimer == nil {
+        if loginMode && arguments.contains("--request-keyboard-access") && pendingAuthorization == nil {
             showSettings()
             requestKeyboardPermission()
         }
@@ -99,8 +117,10 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
             connected.isEnabled = false
         }
         let title: String
-        if keyboardAuthorizationTimer != nil {
+        if pendingAuthorization == .keyboard {
             title = "正在等待鍵盤音量鍵授權⋯"
+        } else if pendingAuthorization == .systemAudio {
+            title = "正在等待系統音訊擷取授權⋯"
         } else if busy {
             title = "正在檢查音訊⋯"
         } else {
@@ -108,7 +128,7 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
         }
         let toggle = menu.addItem(withTitle: title, action: #selector(toggleAudio), keyEquivalent: "")
         toggle.target = self
-        toggle.isEnabled = !busy
+        toggle.isEnabled = !busy || pendingAuthorization != nil
         let mixer = menu.addItem(withTitle: "各 App 音量⋯", action: #selector(showMixer), keyEquivalent: "")
         mixer.target = self
         let preferences = menu.addItem(withTitle: "設定⋯", action: #selector(showSettings), keyEquivalent: ",")
@@ -229,8 +249,8 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggleAudio() {
-        if keyboardAuthorizationTimer != nil {
-            keyboardAuthorizationWindow?.present()
+        if let pendingAuthorization {
+            authorizationWindow?.present(for: pendingAuthorization)
         } else if bridge != nil {
             stop()
         } else {
@@ -239,14 +259,16 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
     }
 
     private func start() {
-        guard !busy, bridge == nil, keyboardAuthorizationTimer == nil else { return }
+        guard !busy, bridge == nil, pendingAuthorization == nil else { return }
         startAudio()
     }
 
     private func startAudio() {
+        guard !busy else { return }
         let target: AudioDeviceID
         if testMode {
             guard let selected = AudioDevices.id(for: arguments[2]), AudioDevices.canOutput(selected) else {
+                finishAuthorizationWait()
                 stop()
                 showStartupError("找不到指定的測試輸出。")
                 return
@@ -256,6 +278,7 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
             let devices = AudioDevices.hdmiOutputs()
             let current = AudioDevices.defaultDevice(AudioDevices.media)
             guard let selected = AudioDevices.preferredHDMIOutput(from: devices, current: current) else {
+                finishAuthorizationWait()
                 stop()
                 let message = devices.isEmpty ? "找不到 HDMI 音訊輸出。請確認電視或螢幕已開啟，並切換到這台 Mac 使用的 HDMI 輸入。"
                     : "找到多個 HDMI 音訊輸出。請在「系統設定 → 聲音」選取要控制的 HDMI 裝置，再按一次開始。"
@@ -265,7 +288,7 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
             target = selected
         }
         guard synchronizeKeyboard(force: true, preparing: true) else {
-            waitForKeyboardAuthorization()
+            waitForAuthorization(.keyboard)
             return
         }
 
@@ -273,37 +296,84 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
         refreshMixerApplications(force: true)
         let initialGains = appGains()
         let initialProcessIDs = runningMixerApps.mapValues(\.processIDs)
+        let keyboardRequired = settings.keyboardVolumeKeys
         busy = true
+        preparingAudio = true
+        if pendingAuthorization != .systemAudio {
+            logAuthorization(.systemAudio, "pending")
+        }
         updateMenu()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result {
                 let route = try AudioBridge(target: target, perAppMixer: true)
                 route.setAppMix(gains: initialGains, processIDs: initialProcessIDs)
-                try route.start(initialVolume: startingVolume)
+                try route.prepare()
+                try DispatchQueue.main.sync {
+                    guard let self else { throw HDMIAudioStartInterruption.canceled }
+                    try self.validateAudioActivation()
+                }
+                try route.activate(initialVolume: startingVolume) {
+                    guard !keyboardRequired || HDMIKeyboardVolume.hasPermission else {
+                        throw HDMIAudioStartInterruption.keyboardAuthorizationLost
+                    }
+                }
                 return route
             }
             DispatchQueue.main.async {
-                guard let self else { return }
-                self.busy = false
-                switch result {
-                case .success(let route):
-                    self.bridge = route
-                    guard self.checkActiveKeyboard(force: true) else { return }
-                    self.applyAppMix()
-                    let timer = Timer(timeInterval: 0.12, target: self, selector: #selector(self.updateAudio),
-                                      userInfo: nil, repeats: true)
-                    self.timer = timer
-                    RunLoop.main.add(timer, forMode: .common)
-                    self.updateAudio()
-                    guard self.bridge != nil else { return }
-                    if self.testMode || self.loginMode { fputs("HDMI route active\n", stderr) }
-                    self.refreshMixerWindow()
-                case .failure(let error):
-                    self.stop()
-                    self.showStartupError(error.localizedDescription)
-                }
-                self.updateMenu()
+                self?.finishAudioActivation(result)
             }
+        }
+    }
+
+    private func validateAudioActivation() throws {
+        preparingAudio = false
+        guard !preparationCanceled else { throw HDMIAudioStartInterruption.canceled }
+        logAuthorization(.systemAudio, "ready")
+        finishAuthorizationWait()
+        guard synchronizeKeyboard(force: true, preparing: true) else {
+            throw HDMIAudioStartInterruption.keyboardAuthorizationLost
+        }
+        updateMenu()
+    }
+
+    private func finishAudioActivation(_ result: Result<AudioBridge, Error>) {
+        preparingAudio = false
+        busy = false
+        if preparationCanceled {
+            preparationCanceled = false
+            updateMenu()
+            return
+        }
+        switch result {
+        case .failure(let error):
+            handleAudioStartFailure(error)
+        case .success(let route):
+            bridge = route
+            guard checkActiveKeyboard(force: true) else { return }
+            applyAppMix()
+            let timer = Timer(timeInterval: 0.12, target: self, selector: #selector(updateAudio),
+                              userInfo: nil, repeats: true)
+            self.timer = timer
+            RunLoop.main.add(timer, forMode: .common)
+            updateAudio()
+            guard bridge != nil else { return }
+            if testMode || loginMode { fputs("HDMI route active\n", stderr) }
+            refreshMixerWindow()
+            updateMenu()
+        }
+    }
+
+    private func handleAudioStartFailure(_ error: Error) {
+        if error is HDMISystemAudioAuthorizationRequired {
+            waitForAuthorization(.systemAudio)
+        } else if (error as? HDMIAudioStartInterruption) == .keyboardAuthorizationLost {
+            waitForAuthorization(.keyboard)
+        } else if (error as? HDMIAudioStartInterruption) == .canceled {
+            stop()
+        } else {
+            finishAuthorizationWait()
+            stop()
+            showStartupError(error.localizedDescription)
         }
     }
 
@@ -384,8 +454,8 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
                 try HDMIPreferences.save(next)
             }
             settings = next
-            if keyboardAuthorizationTimer != nil {
-                pollKeyboardAuthorization()
+            if pendingAuthorization != nil {
+                pollAuthorization()
             } else if bridge != nil {
                 _ = checkActiveKeyboard(force: true)
             } else {
@@ -413,53 +483,72 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
     }
 
     private func openKeyboardAuthorizationSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+        openAuthorizationSettings(.keyboard)
+    }
+
+    private func openAuthorizationSettings(_ kind: HDMIAuthorizationKind) {
+        let pane = kind == .keyboard ? "Privacy_Accessibility" : "Privacy_ScreenCapture"
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
             NSWorkspace.shared.open(url)
         }
     }
 
-    private func waitForKeyboardAuthorization() {
-        guard keyboardAuthorizationTimer == nil else { return }
-        let timer = Timer(timeInterval: 1, target: self, selector: #selector(pollKeyboardAuthorization),
+    private func logAuthorization(_ kind: HDMIAuthorizationKind, _ state: String) {
+        fputs("HDMI \(kind.rawValue) authorization \(state)\n", stderr)
+    }
+
+    private func waitForAuthorization(_ kind: HDMIAuthorizationKind) {
+        guard pendingAuthorization != kind else { return }
+        finishAuthorizationWait()
+        pendingAuthorization = kind
+        let timer = Timer(timeInterval: kind == .keyboard ? 1 : 5, target: self, selector: #selector(pollAuthorization),
                           userInfo: nil, repeats: true)
-        keyboardAuthorizationTimer = timer
+        authorizationTimer = timer
         RunLoop.main.add(timer, forMode: .common)
-        if keyboardAuthorizationWindow == nil {
-            keyboardAuthorizationWindow = HDMIKeyboardAuthorizationWindowController(
-                onOpenSettings: { [weak self] in self?.openKeyboardAuthorizationSettings() },
-                onCancel: { [weak self] in self?.cancelKeyboardAuthorization() }
+        if authorizationWindow == nil {
+            authorizationWindow = HDMIAuthorizationWindowController(
+                onOpenSettings: { [weak self] in
+                    guard let self, let kind = self.pendingAuthorization else { return }
+                    self.openAuthorizationSettings(kind)
+                },
+                onCancel: { [weak self] in self?.cancelAuthorization() }
             )
         }
-        fputs("HDMI keyboard authorization pending\n", stderr)
+        logAuthorization(kind, "pending")
         updateMenu()
-        keyboardAuthorizationWindow?.present()
-        if !HDMIKeyboardVolume.hasPermission { HDMIKeyboardVolume.requestPermission() }
+        authorizationWindow?.present(for: kind)
+        if kind == .keyboard, !HDMIKeyboardVolume.hasPermission { HDMIKeyboardVolume.requestPermission() }
     }
 
-    private func finishKeyboardAuthorization() {
-        keyboardAuthorizationTimer?.invalidate()
-        keyboardAuthorizationTimer = nil
-        keyboardAuthorizationWindow?.dismiss()
+    private func finishAuthorizationWait() {
+        authorizationTimer?.invalidate()
+        authorizationTimer = nil
+        pendingAuthorization = nil
+        authorizationWindow?.dismiss()
     }
 
-    @objc private func pollKeyboardAuthorization() {
-        guard keyboardAuthorizationTimer != nil, synchronizeKeyboard(force: true, preparing: true) else { return }
-        finishKeyboardAuthorization()
-        fputs("HDMI keyboard authorization ready\n", stderr)
+    @objc private func pollAuthorization() {
+        guard let pendingAuthorization, !busy else { return }
+        if pendingAuthorization == .keyboard {
+            guard synchronizeKeyboard(force: true, preparing: true) else { return }
+            finishAuthorizationWait()
+            logAuthorization(.keyboard, "ready")
+        }
         startAudio()
     }
 
-    private func cancelKeyboardAuthorization() {
-        guard keyboardAuthorizationTimer != nil else { return }
-        finishKeyboardAuthorization()
-        fputs("HDMI keyboard authorization canceled\n", stderr)
+    private func cancelAuthorization() {
+        guard let kind = pendingAuthorization ?? (preparingAudio ? .systemAudio : nil) else { return }
+        preparationCanceled = preparingAudio
+        finishAuthorizationWait()
+        logAuthorization(kind, "canceled")
         stop()
     }
 
     private func checkActiveKeyboard(force: Bool = false) -> Bool {
         guard synchronizeKeyboard(force: force) else {
             stop()
-            waitForKeyboardAuthorization()
+            waitForAuthorization(.keyboard)
             return false
         }
         return true
@@ -471,7 +560,7 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
         guard force || now >= nextKeyboardCheck else { return !settings.keyboardVolumeKeys || keyboardTapActive }
         nextKeyboardCheck = now + 1
 
-        let needsTap = preparing || busy || bridge != nil || keyboardAuthorizationTimer != nil
+        let needsTap = preparing || busy || bridge != nil || pendingAuthorization != nil
         let permission = settings.keyboardVolumeKeys && HDMIKeyboardVolume.hasPermission
         let ready = permission && (!needsTap || keyboardVolume.start())
         let tapping = ready && bridge != nil
@@ -525,13 +614,13 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
     @objc private func quitApp() { NSApp.terminate(nil) }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        busy ? .terminateCancel : .terminateNow
+        busy && !preparingAudio ? .terminateCancel : .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
-        if keyboardAuthorizationTimer != nil {
-            cancelKeyboardAuthorization()
+        if pendingAuthorization != nil || preparingAudio {
+            cancelAuthorization()
         } else {
             stop()
         }
