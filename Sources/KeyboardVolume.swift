@@ -4,6 +4,7 @@ import IOKit.hidsystem
 
 /// An active event tap owned by the menu application on the main run loop.
 final class HDMIKeyboardVolume {
+    var interceptsVolumeKeys = false
     private let onStep: (Int) -> Void
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
@@ -49,6 +50,7 @@ final class HDMIKeyboardVolume {
 
     func stop() {
         generation &+= 1
+        interceptsVolumeKeys = false
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         if let tap {
             CGEvent.tapEnable(tap: tap, enable: false)
@@ -83,7 +85,7 @@ final class HDMIKeyboardVolume {
             return nil
         }
 
-        guard tap != nil, type.rawValue == UInt32(NX_SYSDEFINED),
+        guard interceptsVolumeKeys, tap != nil, type.rawValue == UInt32(NX_SYSDEFINED),
               let mediaEvent = NSEvent(cgEvent: event),
               mediaEvent.subtype.rawValue == Int16(NX_SUBTYPE_AUX_CONTROL_BUTTONS),
               let direction = Self.step(for: mediaEvent.data1, modifiers: event.flags) else {
@@ -92,7 +94,7 @@ final class HDMIKeyboardVolume {
 
         // The tap stays responsive while the main app writes the Core Audio property.
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.generation == activeGeneration, self.tap != nil else { return }
+            guard let self, self.generation == activeGeneration, self.interceptsVolumeKeys else { return }
             self.onStep(direction)
         }
         return nil
