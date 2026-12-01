@@ -1,8 +1,8 @@
 cask "hdmi-volume" do
-  version "0.3.1"
-  sha256 "77fbf87bccc7e4adc76e72432932e51a8b5ebe3b53fbf93030278e1edae7cd0a"
+  version "0.3.2"
+  sha256 "437cda213b21c2a91f8af6d6d2a497a2033cfec9767ba4fcfcfb6802e729b8e0"
 
-  revision = "c8a7ab636c562f806184ef89489e8845761d0e36"
+  revision = "c3f7b2548b1cb3070fc7f0b71bc1cf65514ee8ad"
   source = "hdmi-volume-macos-#{revision}"
 
   url "https://github.com/kimi7011/hdmi-volume-macos/archive/#{revision}.tar.gz"
