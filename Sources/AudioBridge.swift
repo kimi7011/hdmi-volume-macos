@@ -344,18 +344,28 @@ final class AudioBridge {
 
     func setAppMix(gains: [String: Float], processIDs: [String: Set<pid_t>] = [:]) {
         let next = gains.filter { $0.value.isFinite && $0.value >= 0 && $0.value < 1 }
-        let ids = processIDs.filter { next[$0.key] != nil }
+        // Keep Wine/CrossOver executable apps even at 100% so their device-bypass
+        // taps stay attached after the game opened HDMI directly.
+        let ids = processIDs.filter {
+            next[$0.key] != nil || $0.key.hasPrefix(HDMIProcessTaps.executablePrefix)
+        }
         if Set(next.keys) != Set(appGains.keys) || ids != appProcessIDs { nextMixerUpdate = 0 }
         appGains = next
         appProcessIDs = ids
         capture?.setGains(next)
     }
 
+    private func mixerSelection() -> HDMIMixerSelection? {
+        guard perAppMixer else { return .empty }
+        return HDMIProcessTaps.select(bundleIDs: Set(appGains.keys), processIDs: appProcessIDs,
+                                      includeDeviceBypass: true)
+    }
+
     func prepare() throws {
         guard capture == nil else { throw AudioFailure(message: "音訊擷取已經準備完成。") }
         try verifySystemAudioAuthorization()
         perAppMixerFallbackReason = nil
-        let selection = perAppMixer ? HDMIProcessTaps.select(bundleIDs: Set(appGains.keys), processIDs: appProcessIDs) ?? .empty : .empty
+        let selection = mixerSelection() ?? .empty
         do {
             try prepareCapture(selection: selection)
             isPerAppMixerActive = perAppMixer
@@ -418,7 +428,7 @@ final class AudioBridge {
         let now = ProcessInfo.processInfo.systemUptime
         guard isPerAppMixerActive, now >= nextMixerUpdate, let previous = capture else { return true }
         nextMixerUpdate = now + 0.5
-        guard let selection = HDMIProcessTaps.select(bundleIDs: Set(appGains.keys), processIDs: appProcessIDs) else {
+        guard let selection = mixerSelection() else {
             perAppMixerFallbackReason = "暫時無法取得正在播放的 App。"
             return true
         }
@@ -460,8 +470,11 @@ final class AudioBridge {
         guard let executable = Bundle.main.executableURL else {
             throw AudioFailure(message: "找不到音訊測試工具。")
         }
-        let device = AudioDevices.defaultDevice(AudioDevices.media)
-        guard device != virtual, AudioDevices.canOutput(device), let deviceUID = AudioDevices.uid(device),
+        // Prefer the current default, then the HDMI target. Never probe through the
+        // virtual device — a crashed session can leave it selected with nowhere to play.
+        let media = AudioDevices.defaultDevice(AudioDevices.media)
+        guard let device = AudioDevices.playableOutput(excluding: virtual, preferred: [media, target]),
+              let deviceUID = AudioDevices.uid(device),
               let rate = AudioDevices.read(device, AudioDevices.address(kAudioDevicePropertyNominalSampleRate), Float64(0)),
               rate.isFinite, (8_000...384_000).contains(rate) else {
             throw AudioFailure(message: "無法使用目前的音訊輸出進行授權測試。")

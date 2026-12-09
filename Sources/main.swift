@@ -24,12 +24,7 @@ if arguments.count == 4 && arguments[1] == "--probe",
 }
 
 if arguments.count == 2 && arguments[1] == "--recover-login-route" {
-    let outputs = AudioDevices.hdmiOutputs()
-    let selected = [AudioDevices.defaultDevice(AudioDevices.media), AudioDevices.defaultDevice(AudioDevices.alerts)]
-        .first(where: outputs.contains)
-    let target = (selected ?? (outputs.count == 1 ? outputs.first : nil)).flatMap(AudioDevices.uid)
-    AudioDevices.restore(selector: AudioDevices.media, previous: nil, target: target)
-    AudioDevices.restore(selector: AudioDevices.alerts, previous: nil, target: target)
+    _ = AudioDevices.restoreOrphanedVirtualRoute()
     exit(0)
 }
 
@@ -103,6 +98,9 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
             do { try HDMIPreferences.setLoginEnabled(true, launcher: launcher) }
             catch { fputs("HDMI login migration: \(error.localizedDescription)\n", stderr) }
         }
+        // A previous crash can leave the virtual device selected with no bridge, which
+        // silences the Mac and blocks the authorization probe from starting again.
+        _ = AudioDevices.restoreOrphanedVirtualRoute()
         if testMode || (loginMode && settings.launchAtLogin) { start() }
         if loginMode && arguments.contains("--request-keyboard-access") && pendingAuthorization == nil {
             showSettings()
@@ -215,7 +213,11 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
     }
 
     private func applyAppMix() {
-        bridge?.setAppMix(gains: appGains(), processIDs: runningMixerApps.mapValues(\.processIDs))
+        // Hidden Wine helpers (e.g. Nexon Launcher) should not steal device-bypass taps.
+        let processIDs = runningMixerApps
+            .filter { !mixerSettings.hiddenIDs.contains($0.key) }
+            .mapValues(\.processIDs)
+        bridge?.setAppMix(gains: appGains(), processIDs: processIDs)
     }
 
     private func changeAppVolume(_ identifier: String, level: HDMIMixerLevel) {
@@ -265,6 +267,7 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
 
     private func startAudio() {
         guard !busy else { return }
+        _ = AudioDevices.restoreOrphanedVirtualRoute()
         let target: AudioDeviceID
         if testMode {
             guard let selected = AudioDevices.id(for: arguments[2]), AudioDevices.canOutput(selected) else {
@@ -295,7 +298,9 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
         let startingVolume = settings.rememberVolume ? savedVolume ?? .initial : .initial
         refreshMixerApplications(force: true)
         let initialGains = appGains()
-        let initialProcessIDs = runningMixerApps.mapValues(\.processIDs)
+        let initialProcessIDs = runningMixerApps
+            .filter { !mixerSettings.hiddenIDs.contains($0.key) }
+            .mapValues(\.processIDs)
         let keyboardRequired = settings.keyboardVolumeKeys
         busy = true
         preparingAudio = true

@@ -8,6 +8,9 @@ struct HDMIMixerSelection: Equatable {
         let bundleID: String
         let clients: [AudioObjectID]
         let matchingBundleIDs: [String]
+        /// Wine/CrossOver often keeps the device opened before HDMI routing starts.
+        /// Those streams must be tapped without a device filter and muted at the source.
+        let interceptsAllDevices: Bool
     }
 
     let apps: [App]
@@ -15,35 +18,49 @@ struct HDMIMixerSelection: Equatable {
 }
 
 enum HDMIProcessTaps {
+    static let executablePrefix = "executable:"
+    private static let crossOverLoaderBundle = "com.codeweavers.CrossOver.wineloader"
+
     static func descriptions(selection: HDMIMixerSelection) -> [CATapDescription] {
         let remainder = CATapDescription(excludingProcesses: selection.apps.flatMap(\.clients),
                                          deviceUID: virtualUID, stream: 0)
+        remainder.name = "HDMI 音量控制"
+        remainder.isPrivate = false
+        remainder.muteBehavior = .unmuted
         if #available(macOS 26, *) {
             remainder.bundleIDs = selection.apps.flatMap(\.matchingBundleIDs)
         }
-        let selected = selection.apps.map { app in
-            let description = CATapDescription(processes: app.clients, deviceUID: virtualUID, stream: 0)
+        let selected = selection.apps.map { app -> CATapDescription in
+            let description: CATapDescription
+            if app.interceptsAllDevices {
+                description = CATapDescription(stereoMixdownOfProcesses: app.clients)
+                description.muteBehavior = .mutedWhenTapped
+            } else {
+                description = CATapDescription(processes: app.clients, deviceUID: virtualUID, stream: 0)
+                description.muteBehavior = .unmuted
+            }
+            description.name = app.bundleID
+            description.isPrivate = false
             if #available(macOS 26, *) { description.bundleIDs = app.matchingBundleIDs }
-            return configure(description, name: app.bundleID)
+            return description
         }
-        return [configure(remainder, name: "HDMI 音量控制")] + selected
+        return [remainder] + selected
     }
 
-    private static func configure(_ description: CATapDescription, name: String) -> CATapDescription {
-        description.name = name
-        description.muteBehavior = .unmuted
-        description.isPrivate = false
-        return description
-    }
+    static func select(bundleIDs: Set<String>, processIDs: [String: Set<pid_t>],
+                       includeDeviceBypass: Bool = false) -> HDMIMixerSelection? {
+        var selectedIDs = bundleIDs
+        if includeDeviceBypass {
+            selectedIDs.formUnion(processIDs.keys.filter { $0.hasPrefix(executablePrefix) })
+        }
+        guard !selectedIDs.isEmpty || includeDeviceBypass else { return .empty }
 
-    static func select(bundleIDs: Set<String>, processIDs: [String: Set<pid_t>]) -> HDMIMixerSelection? {
-        guard !bundleIDs.isEmpty else { return .empty }
         var property = AudioDevices.address(kAudioHardwarePropertyProcessObjectList)
         var bytes: UInt32 = 0
         let system = AudioDevices.system
         let stride = MemoryLayout<AudioObjectID>.stride
         guard AudioObjectGetPropertyDataSize(system, &property, 0, nil, &bytes) == noErr else { return nil }
-        guard bytes >= stride else { return .empty }
+        guard bytes >= stride else { return selectedIDs.isEmpty ? .empty : HDMIMixerSelection(apps: []) }
         var ids = [AudioObjectID](repeating: 0, count: Int(bytes) / stride)
         let status = ids.withUnsafeMutableBytes {
             AudioObjectGetPropertyData(system, &property, 0, nil, &bytes, $0.baseAddress!)
@@ -54,39 +71,75 @@ enum HDMIProcessTaps {
         var guiApps: [pid_t: String] = [:]
         var selectedPaths: [(path: String, bundleID: String)] = []
         for app in running where !app.isTerminated {
-            guard let bundleID = app.bundleIdentifier else { continue }
-            if app.activationPolicy == .regular || bundleIDs.contains(bundleID) {
-                guiApps[app.processIdentifier] = bundleID
+            let identifier = applicationIdentifier(app)
+            if app.activationPolicy == .regular || selectedIDs.contains(identifier) {
+                guiApps[app.processIdentifier] = identifier
             }
-            if bundleIDs.contains(bundleID), let path = app.bundleURL?.path {
-                selectedPaths.append((path + "/", bundleID))
+            if selectedIDs.contains(identifier) {
+                let path = app.bundleURL?.path ?? app.executableURL?.deletingLastPathComponent().path
+                if let path { selectedPaths.append((path + "/", identifier)) }
             }
         }
-        for key in processIDs.keys.sorted() where bundleIDs.contains(key) {
+        for key in processIDs.keys.sorted() where selectedIDs.contains(key) || key.hasPrefix(executablePrefix) {
             for pid in processIDs[key] ?? [] where pid > 1 {
                 guiApps[pid] = key
+                if includeDeviceBypass { selectedIDs.insert(key) }
             }
         }
         selectedPaths.sort { $0.path.count > $1.path.count }
 
         var groups: [String: [AudioObjectID]] = [:]
+        var wineClients: [AudioObjectID] = []
         // HAL object IDs identify clients even before the default output is moved.
-        // Taps are still scoped to the virtual output stream, so playback to other
-        // devices is not intercepted.
         for id in ids.prefix(Int(bytes) / stride) {
             let coreAudioBundle = AudioDevices.string(id, selector: kAudioProcessPropertyBundleID)
             let pid = AudioDevices.read(id, AudioDevices.address(kAudioProcessPropertyPID), pid_t(0)) ?? 0
+            if includeDeviceBypass, coreAudioBundle == crossOverLoaderBundle {
+                wineClients.append(id)
+            }
             if let bundleID = owningApp(pid: pid, reportedBundle: coreAudioBundle, guiApps: guiApps,
-                                      selectedPaths: selectedPaths, bundleIDs: bundleIDs) {
+                                      selectedPaths: selectedPaths, bundleIDs: selectedIDs) {
                 groups[bundleID, default: []].append(id)
             }
         }
-        return HDMIMixerSelection(apps: bundleIDs.sorted().compactMap { key in
-            let matching = matchingBundleIDs(for: key, selected: bundleIDs)
+
+        if includeDeviceBypass {
+            for client in wineClients {
+                let pid = AudioDevices.read(client, AudioDevices.address(kAudioProcessPropertyPID), pid_t(0)) ?? 0
+                if let mapped = guiApps[pid] {
+                    // Respect the caller's process list (hidden launchers stay out).
+                    guard selectedIDs.contains(mapped) else { continue }
+                    if groups[mapped]?.contains(client) != true {
+                        groups[mapped, default: []].append(client)
+                    }
+                    continue
+                }
+                let runningOutput = AudioDevices.read(client,
+                    AudioDevices.address(kAudioProcessPropertyIsRunningOutput), UInt32(0)) == 1
+                guard runningOutput else { continue }
+                let key = "\(executablePrefix)CrossOver-\(pid)"
+                selectedIDs.insert(key)
+                if groups[key]?.contains(client) != true {
+                    groups[key, default: []].append(client)
+                }
+            }
+        }
+
+        return HDMIMixerSelection(apps: selectedIDs.sorted().compactMap { key in
+            let matching = matchingBundleIDs(for: key, selected: selectedIDs)
             let clients = groups[key]?.sorted() ?? []
             guard !matching.isEmpty || !clients.isEmpty else { return nil }
-            return HDMIMixerSelection.App(bundleID: key, clients: clients, matchingBundleIDs: matching)
+            let intercept = key.hasPrefix(executablePrefix)
+                || clients.contains { client in
+                    AudioDevices.string(client, selector: kAudioProcessPropertyBundleID) == crossOverLoaderBundle
+                }
+            return HDMIMixerSelection.App(bundleID: key, clients: clients, matchingBundleIDs: matching,
+                                          interceptsAllDevices: intercept)
         })
+    }
+
+    private static func applicationIdentifier(_ app: NSRunningApplication) -> String {
+        app.bundleIdentifier ?? executablePrefix + (app.executableURL?.lastPathComponent ?? app.localizedName ?? "unknown")
     }
 
     private static func matchingBundleIDs(for key: String, selected: Set<String>) -> [String] {

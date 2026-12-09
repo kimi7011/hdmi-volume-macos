@@ -292,7 +292,7 @@ class EQVControl: EQVObject {
         // case, only that number of items will be returned
 
         // only one Source
-        return .integer(0)
+        return .integerList([0])
       case kAudioSelectorControlPropertyItemName:
         // This returns the user-readable name for the selector item in the qualifier
         return .string(EQVDevice.name as CFString)

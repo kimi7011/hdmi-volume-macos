@@ -145,6 +145,33 @@ enum AudioDevices {
             if candidate != virtual, canOutput(candidate), (try? setDefault(candidate, selector: selector)) != nil { return }
         }
     }
+
+    /// Clears a virtual default left behind when the bridge exited without restoring.
+    @discardableResult
+    static func restoreOrphanedVirtualRoute() -> Bool {
+        guard let virtual = id(for: virtualUID) else { return false }
+        let mediaDevice = defaultDevice(media)
+        let alertsDevice = defaultDevice(alerts)
+        guard mediaDevice == virtual || alertsDevice == virtual else { return false }
+        let outputs = hdmiOutputs()
+        let selected = [mediaDevice, alertsDevice].first(where: outputs.contains)
+            ?? preferredHDMIOutput(from: outputs, current: mediaDevice)
+        let target = selected.flatMap(uid)
+        restore(selector: media, previous: nil, target: target)
+        restore(selector: alerts, previous: nil, target: target)
+        let restored = defaultDevice(media) != virtual || defaultDevice(alerts) != virtual
+        if restored { fputs("HDMI restored orphaned virtual route\n", stderr) }
+        return restored
+    }
+
+    static func playableOutput(excluding virtual: AudioDeviceID, preferred: [AudioDeviceID] = []) -> AudioDeviceID? {
+        let ordered = preferred + hdmiOutputs() + devices()
+        var seen = Set<AudioDeviceID>()
+        for candidate in ordered where seen.insert(candidate).inserted {
+            if candidate != virtual, canOutput(candidate), uid(candidate) != nil { return candidate }
+        }
+        return nil
+    }
 }
 
 struct Originals {
@@ -153,8 +180,11 @@ struct Originals {
     let target: String
 
     init(target: String) {
-        media = AudioDevices.uid(AudioDevices.defaultDevice(AudioDevices.media))
-        alerts = AudioDevices.uid(AudioDevices.defaultDevice(AudioDevices.alerts))
+        let mediaUID = AudioDevices.uid(AudioDevices.defaultDevice(AudioDevices.media))
+        let alertsUID = AudioDevices.uid(AudioDevices.defaultDevice(AudioDevices.alerts))
+        // Never treat the virtual device as a restore destination.
+        media = mediaUID == virtualUID ? nil : mediaUID
+        alerts = alertsUID == virtualUID ? nil : alertsUID
         self.target = target
     }
 
