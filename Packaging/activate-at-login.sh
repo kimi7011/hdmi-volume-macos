@@ -19,7 +19,7 @@ check_processes() {
     recovery_running=0
     while IFS= read -r command; do
         case "$command" in
-            "$binary"|"$binary --activate-at-login"|"$binary --activate-at-login "*|"$binary --test-output "*) app_running=1 ;;
+            "$binary"|"$binary --resume"|"$binary --activate-at-login"|"$binary --activate-at-login "*|"$binary --test-output "*) app_running=1 ;;
             "$binary --recover "*) recovery_running=1 ;;
         esac
     done < <(/bin/ps -xww -U "$account" -o command=)

@@ -59,6 +59,16 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
     private var bridge: AudioBridge?
     private var timer: Timer?
     private var busy = false
+    private lazy var updates = HDMIUpdateController(
+        canInstall: { [weak self] in self?.busy == false && self?.pendingAuthorization == nil },
+        stopAudio: { [weak self] in
+            let active = self?.bridge != nil
+            self?.stop()
+            return active
+        },
+        resumeAudio: { [weak self] in self?.start() },
+        menuChanged: { [weak self] in self?.updateMenu() }
+    )
     private var settings = HDMIPreferences.load()
     private var savedVolume = AudioVolumeState.load(from: HDMIPreferences.volumeStateURL)
     private lazy var mixerSettings = HDMIMixerPreferences.load()
@@ -86,6 +96,13 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
     })
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let bundle = Bundle.main.bundleURL
+        if bundle.path.contains("/AppTranslocation/") ||
+            (try? bundle.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) == true {
+            showAlert("請先安裝 HDMI 音量控制", "把 DMG 裡的 HDMI Volume 拖到「應用程式」，再從「應用程式」開啟。")
+            NSApp.terminate(nil)
+            return
+        }
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item?.button?.image = NSImage(systemSymbolName: "hifispeaker", accessibilityDescription: "HDMI 音量控制")
         updateMenu()
@@ -101,7 +118,10 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
         // A previous crash can leave the virtual device selected with no bridge, which
         // silences the Mac and blocks the authorization probe from starting again.
         _ = AudioDevices.restoreOrphanedVirtualRoute()
-        if testMode || (loginMode && settings.launchAtLogin) { start() }
+        let shouldStart = testMode || (loginMode && settings.launchAtLogin) || arguments.dropFirst().first == "--resume"
+        if !testMode { updates.schedule() }
+        if shouldStart { start() }
+        else if !HDMIDriverInstaller.isInstalled { installDriver(thenStart: false) }
         if loginMode && arguments.contains("--request-keyboard-access") && pendingAuthorization == nil {
             showSettings()
             requestKeyboardPermission()
@@ -131,6 +151,7 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
         mixer.target = self
         let preferences = menu.addItem(withTitle: "設定⋯", action: #selector(showSettings), keyEquivalent: ",")
         preferences.target = self
+        updates.addItem(to: menu)
         menu.addItem(.separator())
         let quit = menu.addItem(withTitle: "結束 HDMI 音量控制", action: #selector(quitApp), keyEquivalent: "q")
         quit.target = self
@@ -261,8 +282,38 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
     }
 
     private func start() {
-        guard !busy, bridge == nil, pendingAuthorization == nil else { return }
+        guard !busy, !updates.installing, bridge == nil, pendingAuthorization == nil else { return }
+        if !testMode && !HDMIDriverInstaller.isInstalled {
+            installDriver(thenStart: true)
+            return
+        }
         startAudio()
+    }
+
+    private func installDriver(thenStart: Bool) {
+        busy = true
+        updateMenu()
+        Task {
+            do {
+                if try HDMIDriverInstaller.requestInstallation() {
+                    for _ in 0..<24 where AudioDevices.id(for: virtualUID) == nil {
+                        try await Task.sleep(for: .milliseconds(500))
+                    }
+                    guard AudioDevices.id(for: virtualUID) != nil else {
+                        throw AudioFailure(message: "macOS 尚未載入音訊驅動程式，請重新啟動 Mac 後再試。")
+                    }
+                    if !thenStart { showAlert("已安裝音訊驅動程式", "從選單列的喇叭圖示選「開始控制 HDMI 音量」。") }
+                    busy = false
+                    updateMenu()
+                    if thenStart { start() }
+                    return
+                }
+            } catch {
+                showAlert("無法啟用音訊驅動程式", error.localizedDescription)
+            }
+            busy = false
+            updateMenu()
+        }
     }
 
     private func startAudio() {
@@ -362,7 +413,7 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
             RunLoop.main.add(timer, forMode: .common)
             updateAudio()
             guard bridge != nil else { return }
-            if testMode || loginMode { fputs("HDMI route active\n", stderr) }
+            if testMode || loginMode || arguments.dropFirst().first == "--resume" { fputs("HDMI route active\n", stderr) }
             refreshMixerWindow()
             updateMenu()
         }
@@ -619,7 +670,7 @@ final class HDMIApplication: NSObject, NSApplicationDelegate {
     @objc private func quitApp() { NSApp.terminate(nil) }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        busy && !preparingAudio ? .terminateCancel : .terminateNow
+        updates.installing || (busy && !preparingAudio) ? .terminateCancel : .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {

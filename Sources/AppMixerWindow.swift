@@ -19,7 +19,7 @@ final class HDMIAppMixerWindowController: NSWindowController {
         self.onCurrentChange = onCurrentChange
         self.onDefaultChange = onDefaultChange
         self.onVisibilityChange = onVisibilityChange
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 468),
+        let window = HDMIMenuWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 468),
                               styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         super.init(window: window)
         window.title = "個別 App 音量"
@@ -34,9 +34,7 @@ final class HDMIAppMixerWindowController: NSWindowController {
 
     func present(rows: [HDMIMixerRowState], enabled: Bool, fallbackReason: String? = nil) {
         refresh(rows: rows, enabled: enabled, fallbackReason: fallbackReason)
-        showWindow(nil)
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        (window as? HDMIMenuWindow)?.presentFromMenu()
     }
 
     func refresh(rows: [HDMIMixerRowState], enabled: Bool, fallbackReason: String? = nil) {

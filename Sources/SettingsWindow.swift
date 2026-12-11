@@ -64,7 +64,7 @@ final class HDMISettingsWindowController: NSWindowController {
         self.onVolume = onVolume
         self.onStep = onStep
         self.onKeyboardPermission = onKeyboardPermission
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 302),
+        let window = HDMIMenuWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 302),
                               styleMask: [.titled, .closable],
                               backing: .buffered, defer: false)
         super.init(window: window)
@@ -80,9 +80,7 @@ final class HDMISettingsWindowController: NSWindowController {
 
     func present(settings: HDMISettings, volume: Float32?, keyboardPermission: Bool) {
         refresh(settings: settings, volume: volume, keyboardPermission: keyboardPermission)
-        showWindow(nil)
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        (window as? HDMIMenuWindow)?.presentFromMenu()
     }
 
     func refresh(settings: HDMISettings, volume: Float32?, keyboardPermission: Bool) {

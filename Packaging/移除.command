@@ -2,6 +2,8 @@
 set -euo pipefail
 app_path='/Applications/HDMI Volume.app'
 driver_path='/Library/Audio/Plug-Ins/HAL/HDMIVolume.driver'
+keep_app=0
+if [[ "${1:-}" == --keep-app ]]; then keep_app=1; fi
 if [[ ! -e "$app_path" && ! -e "$driver_path" ]]; then
     echo '找不到已安裝的 HDMI 音量控制。'
     exit 0
@@ -18,7 +20,7 @@ fi
 if [[ -f "$login_plist" ]]; then /bin/rm "$login_plist"; fi
 
 # The recovery process stays alive until the main app has released the route.
-app_pattern='^/Applications/HDMI Volume[.]app/Contents/MacOS/HDMIVolume($| --activate-at-login( --request-keyboard-access)?$| --test-output [^ ]+$)'
+app_pattern='^/Applications/HDMI Volume[.]app/Contents/MacOS/HDMIVolume($| --resume$| --activate-at-login( --request-keyboard-access)?$| --test-output [^ ]+$)'
 if /usr/bin/pgrep -f "$app_pattern" >/dev/null; then
     /usr/bin/pkill -TERM -f "$app_pattern" || true
     for attempt in {1..10}; do
@@ -31,6 +33,7 @@ if /usr/bin/pgrep -f "$app_pattern" >/dev/null; then
     done
 fi
 
-/usr/bin/sudo /bin/rm -rf "$driver_path" "$app_path"
+if [[ "$keep_app" == 0 ]]; then /usr/bin/sudo /bin/rm -rf "$app_path"; fi
+/usr/bin/sudo /bin/rm -rf "$driver_path"
 /usr/bin/sudo /usr/bin/killall coreaudiod 2>/dev/null || true
 echo '已移除 HDMI 音量控制。'
